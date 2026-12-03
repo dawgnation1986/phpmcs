@@ -56,6 +56,7 @@ require __DIR__ . '/../src/ItemIds.php';
 require __DIR__ . '/../src/CraftingTrait.php';
 require __DIR__ . '/../src/Skin/Skins.php';
 require __DIR__ . '/../src/PluginManager.php';
+require __DIR__ . '/../src/PlayerData.php';
 require __DIR__ . '/../src/Server.php';
 
 $port = 25565;

@@ -88,6 +88,12 @@ final class Connection
     public int $portalDim = 0;
     /** 上次切维度的时刻，用来给传送门判定加冷却（不然会在门里来回弹） */
     public float $portalDimAt = 0.0;
+
+    /** 是不是 OP（进服时按 ops.json 判定） */
+    public bool $isOp = false;
+
+    /** /back 用的上一个位置 [x,y,z] */
+    public ?array $lastPos = null;
     /** 维度包补发时刻（>0 表示待补发） */
     public float $portalResyncAt = 0.0;
     /** 进传送门前的位置，回来时用 */
@@ -298,6 +304,15 @@ final class Server
     /** 插件系统：plugins/ 下的文件在启动时载入 */
     private PluginManager $plugins;
 
+    /** 玩家附加数据（钱、家） */
+    private PlayerData $pdata;
+
+    /** @var string[] OP 名单（小写用户名），存 ops.json */
+    private array $ops = [];
+
+    /** @var array<string, array{from:string, at:float}> 待接受的 tpa 请求：目标 => [发起人, 时间] */
+    private array $tpaPending = [];
+
     /** @var array<int, Connection> */
     private array $conns = [];
 
@@ -348,7 +363,21 @@ final class Server
         $this->startedAt = microtime(true);
         $this->lastKeepAlive = microtime(true);
         $this->lastSave = microtime(true);
-        $this->plugins = new PluginManager();
+        $this->plugins = new PluginManager($this);
+        $this->pdata = new PlayerData(dirname(__DIR__) . '/data/players.json');
+
+        // OP 名单：项目根目录的 ops.json，就是个字符串数组
+        $opFile = dirname(__DIR__) . '/ops.json';
+        if (is_file($opFile)) {
+            $list = json_decode((string) @file_get_contents($opFile), true);
+            if (is_array($list)) {
+                foreach ($list as $name) {
+                    if (is_string($name) && $name !== '') {
+                        $this->ops[] = strtolower($name);
+                    }
+                }
+            }
+        }
     }
 
     /**
@@ -672,6 +701,19 @@ final class Server
     private function join(Connection $c): void
     {
         $c->uuid = self::offlineUuid($c->username);
+        $c->isOp = in_array(strtolower($c->username), $this->ops, true);
+
+        // 名单为空时，第一个进服的人自动当 OP。
+        // 不然 /op 需要 OP 权限，永远没人能成为 OP。
+        if ($this->ops === [] && $c->username !== '') {
+            $this->ops[] = strtolower($c->username);
+            $c->isOp = true;
+            @file_put_contents(
+                dirname(__DIR__) . '/ops.json',
+                json_encode($this->ops, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+            );
+            $this->log("  名单是空的，把 {$c->username} 设成第一个 OP");
+        }
         $c->entityId = $this->nextEntityId++;
         $c->state = Connection::STATE_PLAY;
         // 用上次的模式，没有记录才用世界默认（/gm 换过之后重进保持）
@@ -914,12 +956,18 @@ final class Server
             return;
         }
         $this->log(sprintf('  插件 %d 个：%s', $n, implode('、', $this->plugins->names())));
-        $this->log('  注册的事件：' . implode('、', $this->plugins->events()));
+        $this->log(sprintf('  事件：%s ｜ 定时器 %d 个',
+            implode('、', $this->plugins->events()) ?: '(无)',
+            $this->plugins->timerCount()));
     }
 
-    public function emit(string $event, mixed ...$args): void
+    /**
+     * 广播事件。返回 false 表示有插件否决了这件事（比如领地保护）。
+     * 调用方需要自己决定要不要 return。
+     */
+    public function emit(string $event, mixed ...$args): bool
     {
-        $this->plugins->emit($event, ...$args);
+        return $this->plugins->emit($event, ...$args);
     }
 
     public function apiGiveItem(Connection $p, int $id, int $count, array $extra = []): void
@@ -927,9 +975,9 @@ final class Server
         $this->giveItem($p, $id, $count, 0, $extra);
     }
 
-    public function apiChat(Connection $p, string $text): void
+    public function apiChat(Connection $p, string $text, string $color = 'white'): void
     {
-        $this->sendChat($p, ['text' => $text], 1);
+        $this->sendChat($p, ['text' => $text, 'color' => $color], 1);
     }
 
     public function apiBroadcast(string $text): void
@@ -966,6 +1014,198 @@ final class Server
     public function apiWorld(): AnvilWorld
     {
         return $this->world;
+    }
+
+    /** 传送（三个维度都会自动切，走坐标带判断） */
+    public function apiTeleport(Connection $p, float $x, float $y, float $z): void
+    {
+        $p->x = $x;
+        $p->y = $y;
+        $p->z = $z;
+        $p->fallFrom = -1.0;
+        $p->send(self::C_POS_LOOK, (new Writer())
+            ->double($x)->double($y)->double($z)
+            ->float($p->yaw)->float($p->pitch)->byte(0));
+    }
+
+    public function apiSetHealth(Connection $p, float $hp): void
+    {
+        $p->health = max(0.0, min(20.0, $hp));
+        $this->syncVitals($p, true);
+    }
+
+    public function apiSetFood(Connection $p, int $food): void
+    {
+        $p->food = max(0, min(20, $food));
+        $this->syncVitals($p, true);
+    }
+
+    /** 在坐标上掉一件东西出来（不绑定玩家） */
+    public function apiDropItem(float $x, float $y, float $z, int $id, int $count, int $meta = 0): void
+    {
+        $this->spawnDrop((int) floor($x), (int) floor($y), (int) floor($z), $id, $count, $meta, null);
+    }
+
+    /** 踢下线 */
+    public function apiKick(Connection $p, string $reason): void
+    {
+        $p->send(self::C_DISCONNECT, (new Writer())
+            ->string(json_encode(['text' => $reason], JSON_UNESCAPED_UNICODE)));
+        // 直接走 drop()，这样别的玩家那边也会收到销毁通知。
+        // 只设 closed 的话 drop() 会在开头 return，人就永远留在别人屏幕上。
+        $this->drop($p, $reason);
+    }
+
+    /** 现在的游戏内时间（0..24000，0 是日出） */
+    public function apiTimeOfDay(): int
+    {
+        return (int) $this->world->timeOfDay();
+    }
+
+    // ---------------- Web 管理面板 ----------------
+    // 面板是独立进程（php -S 跑 admin/），和主服务端靠文件通信：
+    //   data/status.json  主服务端每 3 秒写一次，面板读
+    //   data/cmd.json     面板写，主服务端收走执行后删掉
+    // 没走 socket 是因为主循环已经够忙了，文件信箱够用且不会互相卡。
+
+    private float $lastAdminSync = 0.0;
+
+    private function adminTick(float $now): void
+    {
+        if ($now - $this->lastAdminSync >= 3.0) {
+            $this->lastAdminSync = $now;
+
+            $online = [];
+            foreach ($this->players() as $p) {
+                $online[] = [
+                    'name' => $p->username,
+                    'x' => round($p->x, 1),
+                    'y' => round($p->y, 1),
+                    'z' => round($p->z, 1),
+                    'hp' => round($p->health, 1),
+                    'food' => $p->food,
+                    'op' => $p->isOp,
+                    'money' => $this->pdata->money($p->uuid),
+                    'dim' => $p->portalDim,
+                ];
+            }
+
+            $allPlayers = $this->pdata->all();
+
+            $status = [
+                'online' => $online,
+                'count' => count($online),
+                'uptime' => (int) ($now - $this->startedAt),
+                'plugins' => $this->plugins->names(),
+                'events' => $this->plugins->events(),
+                'timers' => $this->plugins->timerCount(),
+                'players' => $allPlayers,
+                'ops' => $this->ops,
+                'time' => $this->world->timeOfDay(),
+                'updated' => time(),
+            ];
+
+            $dir = dirname(__DIR__) . '/data';
+            if (!is_dir($dir)) {
+                @mkdir($dir, 0777, true);
+            }
+            @file_put_contents(
+                $dir . '/status.json',
+                json_encode($status, JSON_UNESCAPED_UNICODE)
+            );
+        }
+
+        // 面板下发的命令
+        $cmdFile = dirname(__DIR__) . '/data/cmd.json';
+        if (!is_file($cmdFile)) {
+            return;
+        }
+        $raw = @file_get_contents($cmdFile);
+        @unlink($cmdFile);
+        if (!is_string($raw) || trim($raw) === '') {
+            return;
+        }
+
+        $items = json_decode($raw, true);
+        if (!is_array($items)) {
+            $items = [$items];
+        }
+
+        foreach ($items as $item) {
+            $line = trim((string) ($item['cmd'] ?? ''));
+            if ($line === '') {
+                continue;
+            }
+            if ($line[0] !== '/') {
+                $line = '/' . $line;
+            }
+            $as = (string) ($item['as'] ?? '');
+            $who = null;
+            foreach ($this->players() as $pp) {
+                if ($as === '' || strcasecmp($pp->username, $as) === 0) {
+                    $who = $pp;
+                    break;
+                }
+            }
+            if ($who === null) {
+                $this->log("  [面板] 找不到执行者 {$as}，命令 {$line} 跳过");
+                continue;
+            }
+            $this->log("  [面板] {$who->username} 执行 {$line}");
+            $this->command($who, $line);
+        }
+    }
+
+    // ---- 经济 ----
+
+    public function apiMoney(Connection $p): int
+    {
+        return $this->pdata->money($p->uuid, $p->username);
+    }
+
+    public function apiAddMoney(Connection $p, int $delta): int
+    {
+        return $this->pdata->addMoney($p->uuid, $delta, $p->username);
+    }
+
+    public function apiTakeMoney(Connection $p, int $amount): bool
+    {
+        return $this->pdata->takeMoney($p->uuid, $amount, $p->username);
+    }
+
+    /** @return array<int, array{0:string, 1:int}> */
+    public function apiTopMoney(int $limit = 10): array
+    {
+        return $this->pdata->topMoney($limit);
+    }
+
+    // ---- 家 / 传送点 ----
+
+    public function apiSetHome(Connection $p, string $name = 'main'): void
+    {
+        $this->pdata->setHome($p->uuid, $name, $p->x, $p->y, $p->z, $p->username);
+    }
+
+    public function apiHome(Connection $p, string $name = 'main'): ?array
+    {
+        return $this->pdata->home($p->uuid, $name);
+    }
+
+    /** @return string[] */
+    public function apiHomes(Connection $p): array
+    {
+        return $this->pdata->homes($p->uuid);
+    }
+
+    public function apiDelHome(Connection $p, string $name): bool
+    {
+        return $this->pdata->delHome($p->uuid, $name);
+    }
+
+    /** 立刻落盘（插件改了钱/家之后可以主动调，不管也行，存盘时一起写） */
+    public function apiSaveData(): void
+    {
+        $this->pdata->save(true);
     }
 
     private function players(): array
@@ -2568,7 +2808,17 @@ final class Server
             return;
         }
         $id = $state >> 4;
-        $this->emit('onBlockBreak', $this, $c, $x, $y, $z, $id);
+        // 插件有权否决这次破坏（领地保护、禁止挖基岩之类的）
+        if (!$this->emit('onBlockBreak', $this, $c, $x, $y, $z, $id)) {
+            // 把客户端那边已经挖掉的方块补回去
+            foreach ($this->players() as $pp) {
+                $pp->send(self::C_BLOCK_CHANGE, (new Writer())
+                    ->raw($this->packPositionBytes($x, $y, $z))
+                    ->varInt($state));
+            }
+
+            return;
+        }
 
         // 挖矿经验（原版数值）：煤1 青金石3 钻石4 红石3 绿宝石4 石英1
         $oreXp = [16 => 1, 21 => 3, 56 => 4, 73 => 3, 129 => 4, 153 => 1][$id] ?? 0;
@@ -3835,19 +4085,48 @@ final class Server
         $cmd = strtolower(ltrim(array_shift($parts) ?? '', '/'));
         $arg = strtolower($parts[0] ?? '');
 
+        // 插件注册的命令优先
+        if ($this->plugins->hasCommand($cmd)) {
+            $this->plugins->runCommand($cmd, $c, $parts);
+
+            return;
+        }
+
         switch ($cmd) {
             case 'help':
-                $this->sendChat($c, ['text' => '可用命令：', 'color' => 'yellow'], 1);
-                $this->sendChat($c, ['text' => '/gm <0|1|2|3>  切换模式（0 生存 / 1 创造）', 'color' => 'gray'], 1);
-                $this->sendChat($c, ['text' => '/spawn  回到出生点', 'color' => 'gray'], 1);
-                $this->sendChat($c, ['text' => '/who  看看谁在线', 'color' => 'gray'], 1);
-                $this->sendChat($c, ['text' => '/block x y z  问服务器这个坐标是什么方块', 'color' => 'gray'], 1);
-                $this->sendChat($c, ['text' => '/save  立刻存盘', 'color' => 'gray'], 1);
-                $this->sendChat($c, ['text' => '/reload  丢掉内存缓存、按磁盘重发（验证存盘）', 'color' => 'gray'], 1);
+                $lines = [
+                    ['传送', '/home [名字]  /sethome [名字]  /homes  /delhome <名字>'],
+                    ['', '　/back  /rtp  /tpa <玩家>  /tpaccept  /tpdeny  /tp x y z  /spawn'],
+                    ['家与权限', '/sethome-limit <玩家> <数量>  /op <玩家>  /deop <玩家>  /ops'],
+                    ['管理', '/gm <0|1>  /kill  /seed  /time <set|add> <值>  /save  /reload'],
+                    ['查东西', '/who  /block x y z  /biome  /findbiome  /inv'],
+                    ['调试', '/debug  /foodlog  /fluidfix  /mobtest  /hit'],
+                ];
+
+                // 插件注册的命令，追加在后面
+                $pluginCmds = $this->plugins->commandList();
+                if ($pluginCmds !== []) {
+                    $lines[] = ['插件', implode('  ', array_map(
+                        static fn ($n) => '/' . $n,
+                        array_keys($pluginCmds)
+                    ))];
+                }
+
+                $this->sendChat($c, ['text' => '—— 可用命令 ——', 'color' => 'yellow'], 1);
+                foreach ($lines as [$group, $text]) {
+                    if ($group !== '') {
+                        $this->sendChat($c, ['text' => "【{$group}】", 'color' => 'gold'], 1);
+                    }
+                    $this->sendChat($c, ['text' => $text, 'color' => 'gray'], 1);
+                }
                 break;
 
             case 'gm':
             case 'gamemode':
+                if (!$c->isOp) {
+                    $this->sendChat($c, ['text' => '切换模式需要 OP', 'color' => 'red'], 1);
+                    break;
+                }
                 $gm = match ($arg) {
                     '0', 's', 'survival' => 0,
                     '1', 'c', 'creative' => 1,
@@ -3899,7 +4178,265 @@ final class Server
                 $this->sendChat($c, ['text' => '传送到末地中央岛', 'color' => 'light_purple'], 1);
                 break;
 
+            // ---------------- OP / 家 / 传送 ----------------
+
+            case 'op':
+            case 'deop':
+                if (!$c->isOp) {
+                    $this->sendChat($c, ['text' => '你没有权限', 'color' => 'red'], 1);
+                    break;
+                }
+                $target = strtolower($parts[0] ?? '');
+                if ($target === '') {
+                    $this->sendChat($c, ['text' => '用法：/op <玩家>', 'color' => 'red'], 1);
+                    break;
+                }
+                if ($cmd === 'op') {
+                    if (!in_array($target, $this->ops, true)) {
+                        $this->ops[] = $target;
+                    }
+                } else {
+                    $this->ops = array_values(array_filter($this->ops, static fn ($n) => $n !== $target));
+                }
+                // 同步在线玩家
+                foreach ($this->players() as $pp) {
+                    $pp->isOp = in_array(strtolower($pp->username), $this->ops, true);
+                }
+                @file_put_contents(
+                    dirname(__DIR__) . '/ops.json',
+                    json_encode($this->ops, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+                );
+                $this->sendChat($c, ['text' => ($cmd === 'op' ? '已添加 OP：' : '已移除 OP：') . $target,
+                    'color' => 'green'], 1);
+                $this->log("  {$c->username} /{$cmd} {$target}");
+                break;
+
+            case 'ops':
+                $this->sendChat($c, ['text' => $this->ops === [] ? '没有 OP' : 'OP：' . implode('、', $this->ops),
+                    'color' => 'aqua'], 1);
+                break;
+
+            case 'sethome':
+                $homeName = $parts[0] ?? 'main';
+                $homes = $this->pdata->homes($c->uuid);
+                $limit = $this->pdata->homeLimit($c->uuid, $c->username);
+
+                // 覆盖已有的不算新增
+                if (!in_array($homeName, $homes, true) && count($homes) >= $limit) {
+                    $this->sendChat($c, ['text' => sprintf('你没位置了（%d/%d），先 /delhome 删一个',
+                        count($homes), $limit), 'color' => 'red'], 1);
+                    break;
+                }
+                $this->pdata->setHome($c->uuid, $homeName, $c->x, $c->y, $c->z, $c->username);
+                $this->sendChat($c, ['text' => sprintf('家「%s」设在 %.0f,%.0f,%.0f（%d/%d）',
+                    $homeName, $c->x, $c->y, $c->z,
+                    count($this->pdata->homes($c->uuid)), $limit), 'color' => 'green'], 1);
+                break;
+
+            case 'sethome-limit':
+                if (!$c->isOp) {
+                    $this->sendChat($c, ['text' => '你没有权限', 'color' => 'red'], 1);
+                    break;
+                }
+                $who = $parts[0] ?? '';
+                $num = (int) ($parts[1] ?? -1);
+                if ($who === '' || $num < 0) {
+                    $this->sendChat($c, ['text' => '用法：/sethome-limit <玩家> <数量>', 'color' => 'red'], 1);
+                    break;
+                }
+                foreach ($this->players() as $pp) {
+                    if (strcasecmp($pp->username, $who) === 0) {
+                        $this->pdata->setHomeLimit($pp->uuid, $num, $pp->username);
+                        $this->sendChat($c, ['text' => "{$pp->username} 的家上限设成 {$num}", 'color' => 'green'], 1);
+                        $this->sendChat($pp, ['text' => "你的家上限被设成 {$num}", 'color' => 'yellow'], 1);
+                        $this->pdata->save(true);
+                        break 2;
+                    }
+                }
+                $this->sendChat($c, ['text' => "{$who} 不在线", 'color' => 'red'], 1);
+                break;
+
+            case 'kick':
+                if (!$c->isOp) {
+                    $this->sendChat($c, ['text' => '你没有权限', 'color' => 'red'], 1);
+                    break;
+                }
+                $who = $parts[0] ?? '';
+                if ($who === '') {
+                    $this->sendChat($c, ['text' => '用法：/kick <玩家>', 'color' => 'red'], 1);
+                    break;
+                }
+                $hit = false;
+                foreach ($this->players() as $pp) {
+                    if (strcasecmp($pp->username, $who) !== 0) {
+                        continue;
+                    }
+                    $hit = true;
+                    $this->apiKick($pp, '被管理员踢下线');
+                    $this->sendChat($c, ['text' => "踢掉了 {$pp->username}", 'color' => 'green'], 1);
+                    $this->log("  {$c->username} 踢掉 {$pp->username}");
+                    break;
+                }
+                if (!$hit) {
+                    $this->sendChat($c, ['text' => "{$who} 不在线", 'color' => 'red'], 1);
+                }
+                break;
+
+            case 'eco':
+                if (!$c->isOp) {
+                    $this->sendChat($c, ['text' => '你没有权限', 'color' => 'red'], 1);
+                    break;
+                }
+                $who = $parts[0] ?? '';
+                $op = strtolower($parts[1] ?? '');
+                $num = (int) ($parts[2] ?? 0);
+                if ($who === '' || !in_array($op, ['add', 'set', 'take'], true)) {
+                    $this->sendChat($c, ['text' => '用法：/eco <玩家> add|set|take <金额>', 'color' => 'red'], 1);
+                    break;
+                }
+                $hit = false;
+                foreach ($this->players() as $pp) {
+                    if (strcasecmp($pp->username, $who) !== 0) {
+                        continue;
+                    }
+                    $hit = true;
+                    if ($op === 'add') {
+                        $now = $this->pdata->addMoney($pp->uuid, $num, $pp->username);
+                    } elseif ($op === 'set') {
+                        $this->pdata->set($pp->uuid, 'money', max(0, $num));
+                        $now = max(0, $num);
+                    } else {
+                        $this->pdata->takeMoney($pp->uuid, $num, $pp->username);
+                        $now = $this->pdata->money($pp->uuid);
+                    }
+                    $this->pdata->save(true);
+                    $this->sendChat($c, ['text' => "{$pp->username} 现在有 {$now} 金币", 'color' => 'green'], 1);
+                    $this->sendChat($pp, ['text' => "你的余额变成 {$now} 金币", 'color' => 'gold'], 1);
+                    break;
+                }
+                if (!$hit) {
+                    $this->sendChat($c, ['text' => "{$who} 不在线", 'color' => 'red'], 1);
+                }
+                break;
+
+            case 'delhome':
+            case 'del':
+                $homeName = $parts[0] ?? '';
+                $ok = $homeName !== '' && $this->pdata->delHome($c->uuid, $homeName);
+                $this->sendChat($c, ['text' => $ok ? "删掉了「{$homeName}」" : '用法：/delhome <名字>',
+                    'color' => $ok ? 'green' : 'red'], 1);
+                break;
+
+            case 'home':
+                // 不带名字就回第一个设的家
+                $homeName = $parts[0] ?? '';
+                if ($homeName === '') {
+                    $list = $this->pdata->homes($c->uuid);
+                    if ($list === []) {
+                        $this->sendChat($c, ['text' => '还没设过家，先 /sethome', 'color' => 'red'], 1);
+                        break;
+                    }
+                    $homeName = $list[0];
+                }
+                $pos = $this->pdata->home($c->uuid, $homeName);
+                if ($pos === null) {
+                    $this->sendChat($c, ['text' => "没有叫「{$homeName}」的家", 'color' => 'red'], 1);
+                    break;
+                }
+                $c->lastPos = [$c->x, $c->y, $c->z];
+                $this->apiTeleport($c, $pos[0], $pos[1], $pos[2]);
+                $this->sendChat($c, ['text' => "回到「{$homeName}」", 'color' => 'green'], 1);
+                break;
+
+            case 'homes':
+                $list = $this->pdata->homes($c->uuid);
+                $limit = $this->pdata->homeLimit($c->uuid, $c->username);
+                if ($list === []) {
+                    $this->sendChat($c, ['text' => "还没设过家（0/{$limit}），/sethome 设一个", 'color' => 'aqua'], 1);
+                    break;
+                }
+                $this->sendChat($c, ['text' => sprintf('%d/%d：%s', count($list), $limit, implode('、', $list)),
+                    'color' => 'aqua'], 1);
+                break;
+
+            case 'back':
+                if ($c->lastPos === null) {
+                    $this->sendChat($c, ['text' => '没有可返回的位置', 'color' => 'red'], 1);
+                    break;
+                }
+                $back = $c->lastPos;
+                $c->lastPos = [$c->x, $c->y, $c->z];
+                $this->apiTeleport($c, $back[0], $back[1], $back[2]);
+                $this->sendChat($c, ['text' => '已返回上一个位置', 'color' => 'green'], 1);
+                break;
+
+            case 'tpa':
+                $targetName = $parts[0] ?? '';
+                if ($targetName === '') {
+                    $this->sendChat($c, ['text' => '用法：/tpa <玩家>', 'color' => 'red'], 1);
+                    break;
+                }
+                $to = null;
+                foreach ($this->players() as $pp) {
+                    if (strcasecmp($pp->username, $targetName) === 0) {
+                        $to = $pp;
+                        break;
+                    }
+                }
+                if ($to === null) {
+                    $this->sendChat($c, ['text' => "没找到 {$targetName}", 'color' => 'red'], 1);
+                    break;
+                }
+                $this->tpaPending[strtolower($to->username)] = ['from' => $c->username, 'at' => microtime(true)];
+                $this->sendChat($to, ['text' => "{$c->username} 想传送到你这里，/tpaccept 或者 /tpdeny",
+                    'color' => 'yellow'], 1);
+                $this->sendChat($c, ['text' => "请求已发给 {$to->username}", 'color' => 'green'], 1);
+                break;
+
+            case 'tpaccept':
+            case 'tpdeny':
+                $me = strtolower($c->username);
+                $req = $this->tpaPending[$me] ?? null;
+                unset($this->tpaPending[$me]);
+                if ($req === null || microtime(true) - $req['at'] > 60) {
+                    $this->sendChat($c, ['text' => '没有待处理的传送请求', 'color' => 'red'], 1);
+                    break;
+                }
+                if ($cmd === 'tpdeny') {
+                    $this->sendChat($c, ['text' => '已拒绝', 'color' => 'gray'], 1);
+                    break;
+                }
+                foreach ($this->players() as $pp) {
+                    if ($pp->username === $req['from']) {
+                        $pp->lastPos = [$pp->x, $pp->y, $pp->z];
+                        $this->apiTeleport($pp, $c->x, $c->y, $c->z);
+                        $this->sendChat($pp, ['text' => "已传送到 {$c->username}", 'color' => 'green'], 1);
+                        break;
+                    }
+                }
+                $this->sendChat($c, ['text' => '已接受', 'color' => 'green'], 1);
+                break;
+
+            case 'rtp':
+                // 随机传送到主世界的某个位置，避开出生点附近的海和太高的地方
+                $rx = random_int(-3000, 3000);
+                $rz = random_int(-3000, 3000);
+                $ch = $this->world->chunk($rx >> 4, $rz >> 4);
+                $ry = 64;
+                for ($y = 120; $y >= 20; $y--) {
+                    if ($ch->blockState($rx & 15, $y, $rz & 15) !== 0
+                        && $ch->blockState($rx & 15, $y + 1, $rz & 15) === 0) {
+                        $ry = $y + 1;
+                        break;
+                    }
+                }
+                $c->lastPos = [$c->x, $c->y, $c->z];
+                $this->apiTeleport($c, $rx + 0.5, (float) $ry, $rz + 0.5);
+                $this->sendChat($c, ['text' => "随机传送到 {$rx},{$ry},{$rz}", 'color' => 'green'], 1);
+                break;
+
             case 'tp':
+                if (!$c->isOp) { $this->sendChat($c, ['text' => '这个命令需要 OP', 'color' => 'red'], 1); break; }
                 if (count($parts) < 3) {
                     $this->sendChat($c, ['text' => '用法：/tp x y z', 'color' => 'red'], 1);
                     break;
@@ -4188,6 +4725,7 @@ final class Server
                 break;
 
             case 'reload':
+                if (!$c->isOp) { $this->sendChat($c, ['text' => '这个命令需要 OP', 'color' => 'red'], 1); break; }
                 $saved = $this->world->save();
                 $n = $this->world->forgetChunks();
                 foreach ($this->players() as $p) {
@@ -4308,6 +4846,7 @@ final class Server
                 break;
 
             case 'kill':
+                if (!$c->isOp) { $this->sendChat($c, ['text' => '这个命令需要 OP', 'color' => 'red'], 1); break; }
                 // /kill @e 杀光所有生物；/kill 只杀自己（受伤到 0）
                 if (($parts[0] ?? '') === '@e') {
                     $n = count($this->mobs);
@@ -4322,6 +4861,7 @@ final class Server
                 break;
 
             case 'mobtest':
+                if (!$c->isOp) { $this->sendChat($c, ['text' => '这个命令需要 OP', 'color' => 'red'], 1); break; }
                 // 调试：不管昼夜、不管群系，把 16 种生物在你面前排一排
                 $baseY = (int) floor($c->y);
                 $fx = $c->x + sin(deg2rad(-$c->yaw)) * 5;
@@ -5642,6 +6182,8 @@ final class Server
         $this->tickPortalDimResync($now);
         $this->tickDimSync($now);
         $this->tickDragon($now);
+        $this->plugins->tick($now);
+        $this->adminTick($now);
         $this->tickEndPortal($now);
         $this->tickFluids($now);
         $this->tickFurnaces($now);
@@ -5907,6 +6449,7 @@ final class Server
         // 改了方块两秒内落盘：进程被硬关也最多丢两秒
         if ($now - $this->lastSave >= 2) {
             $this->lastSave = $now;
+            $this->pdata->save();   // 内部有 dirty 保护，没改动就不写
             $n = $this->world->save();
             if ($n > 0) {
                 $this->log("存盘 {$n} 个区块");
@@ -5925,6 +6468,17 @@ final class Server
         @fclose($c->socket);
         unset($this->conns[$key]);
         $this->log("- 断开 {$c->remote}" . ($c->username !== '' ? " ({$c->username})" : '') . " ({$why})");
+        $this->emit('onQuit', $this, $c);
+
+        // 告诉剩下的人「这个人没了」，否则客户端会一直把他画在原地。
+        // 之前漏了这段，表现就是「踢了但人还站着」。
+        if ($wasPlaying && $c->username !== '') {
+            foreach ($this->players() as $p) {
+                $p->send(self::C_DESTROY_ENTITIES, (new Writer())
+                    ->varInt(1)->varInt($c->entityId));
+                $this->sendTabRemove($p, $c);
+            }
+        }
 
         if ($wasPlaying) {
             // 客户端崩了/直接断线时不会发 Close Window，箱子内容得在这里补存，

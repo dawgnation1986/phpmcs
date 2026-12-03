@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PHPMCS 管理面板</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="glow glow-a"></div>
+<div class="glow glow-b"></div>
+
+<aside class="side">
+  <div class="brand">
+    <span class="dot"></span>
+    <div>
+      <strong>PHPMCS</strong>
+      <small>管理面板</small>
+    </div>
+  </div>
+
+  <nav>
+    <button class="nav on" data-page="overview">概览</button>
+    <button class="nav" data-page="players">玩家</button>
+    <button class="nav" data-page="plugins">插件</button>
+    <button class="nav" data-page="features">功能</button>
+    <button class="nav" data-page="console">命令台</button>
+  </nav>
+
+  <div class="foot">
+    <span id="sync">未连接</span>
+  </div>
+</aside>
+
+<main>
+  <header>
+    <h1 id="title">概览</h1>
+    <div class="badge" id="live">离线</div>
+  </header>
+
+  <section id="page-overview" class="page on">
+    <div class="cards">
+      <article class="card glass"><span>在线</span><strong id="k-online">0</strong></article>
+      <article class="card glass"><span>运行时长</span><strong id="k-uptime">—</strong></article>
+      <article class="card glass"><span>插件</span><strong id="k-plugins">0</strong></article>
+      <article class="card glass"><span>注册玩家</span><strong id="k-players">0</strong></article>
+    </div>
+
+    <article class="card glass wide">
+      <h2>谁在线</h2>
+      <div id="overview-online" class="list"><p class="empty">还没人</p></div>
+    </article>
+  </section>
+
+  <section id="page-players" class="page">
+    <article class="card glass">
+      <div class="card-head">
+        <h2>全部玩家</h2>
+        <input id="player-search" class="input" placeholder="搜名字…">
+      </div>
+      <table class="tbl">
+        <thead>
+          <tr><th>玩家</th><th>状态</th><th>血量</th><th>坐标</th><th>金币</th><th>家</th><th>操作</th></tr>
+        </thead>
+        <tbody id="player-rows"></tbody>
+      </table>
+    </article>
+  </section>
+
+  <section id="page-plugins" class="page">
+    <article class="card glass">
+      <h2>已加载插件</h2>
+      <div id="plugin-list" class="list"><p class="empty">没有插件</p></div>
+    </article>
+  </section>
+
+  <section id="page-features" class="page">
+    <article class="card glass">
+      <h2>功能开关</h2>
+      <p class="hint">改了之后主服务端下一拍就会读到（写 data/features.json）</p>
+      <div id="feature-list" class="list"></div>
+    </article>
+  </section>
+
+  <section id="page-console" class="page">
+    <article class="card glass">
+      <h2>下发命令</h2>
+      <p class="hint">和游戏里敲斜杠命令一样，只是换个入口</p>
+      <div class="row">
+        <select id="cmd-as" class="input"></select>
+        <input id="cmd-text" class="input grow" placeholder="/eco Rain_0vO add 100">
+        <button id="cmd-send" class="btn">执行</button>
+      </div>
+      <pre id="cmd-log" class="log"></pre>
+    </article>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

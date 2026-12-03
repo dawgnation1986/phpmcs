@@ -4,111 +4,175 @@ declare(strict_types=1);
 namespace PhpMc;
 
 /**
- * 极简插件系统。
+ * 插件系统。
  *
- * 一个插件就是一个 PHP 文件，返回一个数组：
+ * 一个插件是一个**文件夹**：
  *
- *     return [
- *         'name' => '自定义掉落',
- *         'onBlockBreak' => function (Server $s, Connection $p, int $x, int $y, int $z, int $id) {
- *             if ($id === 87) {
- *                 $s->apiGiveItem($p, 264, 1);
- *                 $s->apiChat($p, '地狱岩额外掉了个钻石');
- *             }
- *         },
- *     ];
+ *   plugins/
+ *     example/
+ *       plugin.php      ← 必须，返回配置数组
+ *       data.json       ← 可选，插件自己的数据
+ *       lib/Foo.php     ← 可选，插件自己的类
  *
- * 设计上有意做得很小：
- *   - 没有热重载（PHP 常驻进程，改插件要重启服务端）
- *   - 没有依赖管理、没有版本约束
- *   - 插件抛异常只记日志，绝不影响主循环
+ * plugin.php 返回：
  *
- * 想加新事件就在 Server 里找对应位置调 $this->emit('xxx', ...)。
+ *   return [
+ *       'name'    => '示例',
+ *       'version' => '1.0',
+ *       'onJoin'  => fn($s, $p) => ...,
+ *       'onInterval' => [
+ *           [1.0, fn($s) => ...],    // 每 1 秒
+ *           [60.0, fn($s) => ...],   // 每 60 秒
+ *       ],
+ *   ];
+ *
+ * 单文件插件（plugins/xxx.php）也还支持，向后兼容。
  */
 final class PluginManager
 {
-    /** @var array<string, array<int, callable>> 事件名 => 处理函数 */
+    /** @var array<string, array<int, callable>> */
     private array $handlers = [];
 
-    /** @var array<string, string> 插件名 => 文件路径 */
+    /** @var array<int, array{next:float, every:float, fn:callable}> */
+    private array $timers = [];
+
+    /** @var array<string, array{dir:string, meta:array}> */
     private array $loaded = [];
 
-    /** 这些键是元信息，不当成事件 */
-    private const META_KEYS = ['name', 'author', 'version', 'description'];
+    /** @var array<string, array{desc:string, fn:callable, op:bool}> 插件注册的斜杠命令 */
+    private array $commands = [];
 
-    public function loadDir(string $dir): void
+    private const META = ['name', 'version', 'author', 'description', 'onInterval'];
+
+    public function __construct(private Server $server)
     {
-        if (!is_dir($dir)) {
+    }
+
+    public function loadDir(string $root): void
+    {
+        if (!is_dir($root)) {
             return;
         }
-        $files = glob(rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . '*.php');
-        if ($files === false) {
-            return;
+
+        // 文件夹形式的插件
+        foreach (glob(rtrim($root, '/\\') . DIRECTORY_SEPARATOR . '*', GLOB_ONLYDIR) ?: [] as $sub) {
+            $entry = $sub . DIRECTORY_SEPARATOR . 'plugin.php';
+            if (is_file($entry)) {
+                $this->load($entry, $sub);
+            }
         }
-        sort($files);
-        foreach ($files as $file) {
-            $this->loadFile($file);
+
+        // 兼容老的单文件式
+        foreach (glob(rtrim($root, '/\\') . DIRECTORY_SEPARATOR . '*.php') ?: [] as $f) {
+            $this->load($f, dirname($f));
         }
     }
 
-    public function loadFile(string $file): bool
+    private function load(string $file, string $dir): bool
     {
         try {
-            /** @psalm-suppress UnresolvableInclude */
             $def = require $file;
         } catch (\Throwable $e) {
-            error_log(sprintf('[plugin] 载入失败 %s: %s', basename($file), $e->getMessage()));
+            error_log(sprintf('[plugin] 载入失败 %s: %s', basename($dir), $e->getMessage()));
 
             return false;
         }
 
         if (!is_array($def)) {
-            error_log(sprintf('[plugin] %s 没有返回数组，跳过', basename($file)));
+            error_log(sprintf('[plugin] %s 没有返回数组', basename($dir)));
 
             return false;
         }
 
-        $name = (string) ($def['name'] ?? basename($file, '.php'));
+        $name = (string) ($def['name'] ?? basename($dir));
+        $s = $this->server;
 
         foreach ($def as $key => $fn) {
-            if (in_array($key, self::META_KEYS, true) || !str_starts_with((string) $key, 'on')) {
+            if ($key === 'onInterval') {
+                foreach ((array) $fn as $row) {
+                    if (is_array($row) && count($row) >= 2 && is_numeric($row[0]) && is_callable($row[1])) {
+                        $this->timers[] = [
+                            'next' => microtime(true) + (float) $row[0],
+                            'every' => (float) $row[0],
+                            'fn' => $row[1],
+                        ];
+                    }
+                }
                 continue;
             }
-            if (!is_callable($fn)) {
+            if ($key === 'commands') {
+                foreach ((array) $fn as $cmdName => $def) {
+                    $n = strtolower((string) $cmdName);
+                    if (is_array($def) && isset($def['fn']) && is_callable($def['fn'])) {
+                        $this->commands[$n] = [
+                            'desc' => (string) ($def['desc'] ?? ''),
+                            'fn' => $def['fn'],
+                            'op' => (bool) ($def['op'] ?? false),
+                        ];
+                    } elseif (is_callable($def)) {
+                        $this->commands[$n] = ['desc' => '', 'fn' => $def, 'op' => false];
+                    }
+                }
+                continue;
+            }
+            if (in_array($key, self::META, true) || !str_starts_with((string) $key, 'on') || !is_callable($fn)) {
                 continue;
             }
             $this->handlers[$key][] = $fn;
         }
 
-        $this->loaded[$name] = $file;
+        $this->loaded[$name] = ['dir' => $dir, 'meta' => $def];
 
         return true;
     }
 
     /**
-     * 广播一个事件。任何处理函数抛异常都只记日志，不影响其他插件。
+     * 广播事件。
+     *
+     * **返回值可以否决**：任何一个处理函数返回 false，整体就返回 false。
+     * 调用方看到 false 就该中止原流程（比如取消这次方块破坏）。
+     *
+     * @return bool false = 有插件否决
      */
-    public function emit(string $event, mixed ...$args): void
+    public function emit(string $event, mixed ...$args): bool
     {
-        $list = $this->handlers[$event] ?? [];
-        if ($list === []) {
-            return;
-        }
+        $allow = true;
 
-        foreach ($list as $i => $fn) {
+        foreach ($this->handlers[$event] ?? [] as $i => $fn) {
             try {
-                $fn(...$args);
+                if ($fn(...$args) === false) {
+                    $allow = false;
+                }
             } catch (\Throwable $e) {
-                error_log(sprintf(
-                    '[plugin] %s 的第 %d 个处理函数抛异常: %s @ %s:%d',
-                    $event,
-                    $i + 1,
-                    $e->getMessage(),
-                    $e->getFile(),
-                    $e->getLine()
-                ));
+                error_log(sprintf('[plugin] %s #%d: %s @ %s:%d',
+                    $event, $i + 1, $e->getMessage(), $e->getFile(), $e->getLine()));
             }
         }
+
+        return $allow;
+    }
+
+    /** 每拍调一次，跑定时器 */
+    public function tick(float $now): void
+    {
+        foreach ($this->timers as &$t) {
+            if ($now < $t['next']) {
+                continue;
+            }
+            $t['next'] = $now + $t['every'];
+            try {
+                ($t['fn'])($this->server);
+            } catch (\Throwable $e) {
+                error_log('[plugin] 定时器: ' . $e->getMessage());
+            }
+        }
+        unset($t);
+    }
+
+    /** 插件文件夹路径，用来读自己的数据文件 */
+    public function dirOf(string $name): ?string
+    {
+        return $this->loaded[$name]['dir'] ?? null;
     }
 
     public function count(): int
@@ -122,9 +186,52 @@ final class PluginManager
         return array_keys($this->loaded);
     }
 
-    /** @return string[] 已注册的事件名 */
+    /** @return string[] */
     public function events(): array
     {
         return array_keys($this->handlers);
+    }
+
+    public function timerCount(): int
+    {
+        return count($this->timers);
+    }
+
+    // ---------------- 插件命令 ----------------
+
+    /** @return array<string, array{desc:string, fn:callable, op:bool}> */
+    public function commandList(): array
+    {
+        return $this->commands;
+    }
+
+    public function hasCommand(string $name): bool
+    {
+        return isset($this->commands[strtolower($name)]);
+    }
+
+    /**
+     * 跑一个插件命令。$args 是命令名后面的参数数组。
+     */
+    public function runCommand(string $name, Connection $player, array $args): bool
+    {
+        $cmd = $this->commands[strtolower($name)] ?? null;
+        if ($cmd === null) {
+            return false;
+        }
+        if ($cmd['op'] && !$player->isOp) {
+            $player->send((new Writer())
+                ->string(json_encode(['text' => '你没有权限'], JSON_UNESCAPED_UNICODE))
+                ->byte(1), 0x02);
+
+            return true;
+        }
+        try {
+            ($cmd['fn'])($this->server, $player, $args);
+        } catch (\Throwable $e) {
+            error_log(sprintf('[plugin] 命令 /%s: %s', $name, $e->getMessage()));
+        }
+
+        return true;
     }
 }
