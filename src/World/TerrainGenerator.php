@@ -374,6 +374,11 @@ final class TerrainGenerator
         };
         (new OreDecorator($putOre))->decorate($this->seed, $cx, $cz);
 
+        // ---------------- 废弃矿井 ----------------
+        if (MineshaftGenerator::isMineshaftChunk($this->seed, $cx, $cz)) {
+            (new MineshaftGenerator($this->seed, $getBlock, $setBlock))->build($cx, $cz);
+        }
+
         // ---------------- 湖 ----------------
         // 放在矿之后、树之前：先有矿再挖湖，湖边不长树
         (new LakeGenerator($this->seed, $getBlock, $setBlock, $biomeGrid, $surface))
@@ -386,6 +391,12 @@ final class TerrainGenerator
             if (in_array($centerBiome, VillageGenerator::BIOMES, true)) {
                 VillageGenerator::build($cx, $cz, $centerBiome, $surface, $set, $get);
             }
+        }
+
+        // ---------------- 沙漠神殿 ----------------
+        if (TempleGenerator::isTempleChunk($this->seed, $cx, $cz)
+            && in_array($biomeGrid[8 * 16 + 8], [2, 17], true)) {
+            (new TempleGenerator($this->seed, $getBlock, $setBlock))->build($cx, $cz, $surface[8 * 16 + 8] + 1);
         }
 
         // ---------------- 树 ----------------
@@ -542,6 +553,10 @@ final class TerrainGenerator
                 }
             }
         }
+
+        // ---------------- 睡莲/南瓜/藤蔓/蘑菇 ----------------
+        (new VegetationGenerator($this->seed, $getBlock, $setBlock, $biomeGrid, $surface))
+            ->decorate($cx, $cz);
 
         // ---------------- 高度图/天空光/段 ----------------
         $heights = array_fill(0, 256, 0);

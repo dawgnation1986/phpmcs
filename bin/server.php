@@ -25,6 +25,9 @@ require __DIR__ . '/../src/World/CaveCarver.php';
 require __DIR__ . '/../src/World/CaveGenerator.php';
 require __DIR__ . '/../src/World/RavineGenerator.php';
 require __DIR__ . '/../src/World/LakeGenerator.php';
+require __DIR__ . '/../src/World/VegetationGenerator.php';
+require __DIR__ . '/../src/World/MineshaftGenerator.php';
+require __DIR__ . '/../src/World/TempleGenerator.php';
 require __DIR__ . '/../src/World/OreDecorator.php';
 require __DIR__ . '/../src/World/VillageGenerator.php';
 foreach (glob(__DIR__ . '/../src/World/Layer/*.php') as $__f) {

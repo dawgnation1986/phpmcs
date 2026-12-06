@@ -54,7 +54,8 @@ final class LakeGenerator
         }
 
         // 水湖要在地表附近，太高就是山顶倒水，太低会埋在地下
-        $isLava = $surf < 30 || ($surf < 50 && $rand->nextIntBound(3) === 0);
+        // 岩浆湖：地表低于 55 就有机会，55~62 之间再抽一次 1/6
+        $isLava = $surf < 55 || ($surf < 62 && $rand->nextIntBound(6) === 0);
         if (!$isLava && ($surf < 58 || $surf > 74)) {
             return;
         }
