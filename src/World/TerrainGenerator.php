@@ -357,6 +357,8 @@ final class TerrainGenerator
             $sections[$wy >> 4]['blocks'][(($wy & 15) << 8) | ($z << 4) | $x] = chr($id & 0xFF);
         };
         (new CaveGenerator($this->seed, $getBlock, $setBlock))->generate($this->seed, $cx, $cz);
+        // 峡谷：原版排在洞穴后面，因为峡谷更宽，会把洞穴切断
+        (new RavineGenerator($this->seed, $getBlock, $setBlock))->generate($this->seed, $cx, $cz);
 
         // ---------------- 矿石 ----------------
         $putOre = function (int $x, int $y, int $z, int $id) use (&$sections, $surface): void {
@@ -371,6 +373,11 @@ final class TerrainGenerator
             $sections[$sy]['blocks'][$i] = chr($id & 0xFF);
         };
         (new OreDecorator($putOre))->decorate($this->seed, $cx, $cz);
+
+        // ---------------- 湖 ----------------
+        // 放在矿之后、树之前：先有矿再挖湖，湖边不长树
+        (new LakeGenerator($this->seed, $getBlock, $setBlock, $biomeGrid, $surface))
+            ->decorate($cx, $cz);
 
         // ---------------- 村庄 ----------------
         // 选址用原版 MapGenVillage 的公式，群系限定 平原/沙漠/热带草原

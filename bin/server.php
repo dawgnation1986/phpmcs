@@ -23,6 +23,8 @@ require __DIR__ . '/../src/World/DensityField.php';
 require __DIR__ . '/../src/World/SurfaceRules.php';
 require __DIR__ . '/../src/World/CaveCarver.php';
 require __DIR__ . '/../src/World/CaveGenerator.php';
+require __DIR__ . '/../src/World/RavineGenerator.php';
+require __DIR__ . '/../src/World/LakeGenerator.php';
 require __DIR__ . '/../src/World/OreDecorator.php';
 require __DIR__ . '/../src/World/VillageGenerator.php';
 foreach (glob(__DIR__ . '/../src/World/Layer/*.php') as $__f) {
