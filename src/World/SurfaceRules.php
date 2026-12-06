@@ -25,8 +25,10 @@ final class SurfaceRules
                 return [2, 0, 3, 0, true];
             case 30: case 31:           // 冷针叶林
                 return [2, 0, 3, 0, true];
-            case 32: case 33:           // 巨型针叶林：灰化土
-                return [3, 2, 3, 0, false];
+            case 32: case 33:           // 巨型针叶林：草为主，灰化土只是斑块
+                // 原版这里 topBlock 是草方块、filler 是泥土，灰化土是生成时
+                // 另外铺的斑块。之前整片返回灰化土，看起来就像一片灰色沙地。
+                return [2, 0, 3, 0, false];
             case 0: case 10: case 24:   // 海洋 / 深海
                 return [12, 0, 12, 0, false];
             case 6:                     // 沼泽

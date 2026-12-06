@@ -43,7 +43,10 @@ final class BiomeHeights
         3 => 'MidHills',
         // 4 森林：BiomeGenForest 只调 super(id)，用 height_Default = (0.1, 0.2)
         // 之前错写成 MidPlains(0.2, 0.2)，基准高度多一倍，地形整体偏高
-        5 => 'MidPlains',
+        // 5 针叶林：BiomeGenTaiga 构造函数里是 setHeight(height_MidHills)
+        // 之前写成 MidPlains(0.2, 0.2)，基准高度只有原版的五分之一，
+        // 起伏也小得多 —— 表现就是「针叶林中间突然一大块平地」。
+        5 => 'MidHills',
         6 => 'PartiallySubmerged',
         7 => 'ShallowWaters',
         10 => 'Oceans',

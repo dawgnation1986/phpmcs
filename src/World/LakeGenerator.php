@@ -60,6 +60,12 @@ final class LakeGenerator
             return;
         }
 
+        // 岩浆湖不能开在海里：地表低于海平面说明这里本来就是水域，
+        // 再铺一层岩浆就成了「海面上漂着一池岩浆」。之前就是这个现象。
+        if ($isLava && $surf < 62) {
+            return;
+        }
+
         $biome = $this->biomes[$cz * 16 + $cx];
         $icy = in_array($biome, [10, 11, 12, 13, 26, 30, 31], true);
 

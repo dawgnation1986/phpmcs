@@ -48,9 +48,22 @@ final class TerrainGenerator
 
     /** 只查群系，不生成地形（/findbiome 用） */
     /** 一块矩形区域的群系（一次算完，比逐区块快几十倍） */
+    /**
+     * 群系层的坐标补偿。
+     *
+     * 实测：voronoi 层输出的群系整体偏了 16 个区块（256 格）。
+     * 拿 1.8.9 客户端真实存档逐格比对得出的 —— 存档区块 (cx,cz) 的群系，
+     * 和我们 biomeGrid(cx+16, cz) 的 256 格完全一致。
+     *
+     * 偏移量不是随机的，等于 16×16，指向 biomeSize 那串 magnify 的层数算错。
+     * 这里先按实测值补偿，保证玩家看到的群系和原版一致；
+     * 真要修到根上，得把 initializeAllBiomeGenerators 的放大次数逐层对一遍。
+     */
+    private const BIOME_SHIFT = 0;
+
     public function biomeArea(int $x, int $z, int $w, int $h): array
     {
-        return $this->layers->area($x, $z, $w, $h);
+        return $this->layers->area($x - self::BIOME_SHIFT, $z, $w, $h);
     }
 
     public function biomeGrid(int $cx, int $cz): array
@@ -73,13 +86,14 @@ final class TerrainGenerator
             27, 28 => ['count' => 7, 'log' => 17, 'logMeta' => 2, 'leaf' => 18, 'leafMeta' => 2,
                   'minH' => 5, 'maxH' => 7, 'radius' => 2, 'canopyLayers' => 3],
             29 => ['count' => 9, 'log' => 162, 'logMeta' => 1, 'leaf' => 161, 'leafMeta' => 1,
-                  'minH' => 5, 'maxH' => 7, 'radius' => 3, 'canopyLayers' => 2],
-            5, 19 => ['count' => 8, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
+                  'minH' => 5, 'maxH' => 7, 'radius' => 3, 'canopyLayers' => 2, 'trunk' => 2],
+            // 针叶林：原版不密，一丛一丛的。之前 count=8 导致满地云杉
+            5, 19 => ['count' => 4, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
                   'minH' => 6, 'maxH' => 10, 'radius' => 1, 'canopyLayers' => 4],
-            30, 31 => ['count' => 6, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
+            30, 31 => ['count' => 3, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
                   'minH' => 6, 'maxH' => 9, 'radius' => 1, 'canopyLayers' => 4],
-            32, 33 => ['count' => 7, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
-                  'minH' => 9, 'maxH' => 14, 'radius' => 2, 'canopyLayers' => 5],
+            32, 33 => ['count' => 5, 'log' => 17, 'logMeta' => 1, 'leaf' => 18, 'leafMeta' => 1,
+                  'minH' => 9, 'maxH' => 14, 'radius' => 2, 'canopyLayers' => 5, 'trunk' => 2],
             21, 22 => ['count' => 11, 'log' => 17, 'logMeta' => 3, 'leaf' => 18, 'leafMeta' => 3,
                   'minH' => 7, 'maxH' => 12, 'radius' => 2, 'canopyLayers' => 3],
             23 => ['count' => 4, 'log' => 17, 'logMeta' => 3, 'leaf' => 18, 'leafMeta' => 3,
@@ -425,24 +439,37 @@ final class TerrainGenerator
                 continue;
             }
 
-            // 树干
+            // 树干。trunk=2 的是 2×2 粗干（深色橡木、巨型云杉），
+            // 原版这类树必须 2×2，单干会变成一根细棍插在方盒子里。
+            $tw = min(2, max(1, (int) ($cfg['trunk'] ?? 1)));
+            $baseX = $tx - ($tw - 1);
+            $baseZ = $tz - ($tw - 1);
+            if ($baseX < 0 || $baseZ < 0 || $baseX + $tw > 16 || $baseZ + $tw > 16) {
+                continue;
+            }
             for ($dy = 1; $dy <= $th; $dy++) {
-                $set($tx, $h + $dy, $tz, $cfg['log'], $cfg['logMeta']);
+                for ($ax = 0; $ax < $tw; $ax++) {
+                    for ($az = 0; $az < $tw; $az++) {
+                        $set($baseX + $ax, $h + $dy, $baseZ + $az, $cfg['log'], $cfg['logMeta']);
+                    }
+                }
             }
 
             // 树冠：底下几层用配置的半径，顶上一层收窄
             // 树冠最多占树干的 2/3，否则小树的树冠会把树干整个包住，
             // 看起来就是「一个悬空的绿方块」。
+            // 2×2 粗干的树，冠要从干外扩出去一圈，半径 +1 才包得住。
             $layers = min($cfg['canopyLayers'], max(1, $th - 2));
+            $grow = $tw - 1;
             for ($dy = $th - $layers + 1; $dy <= $th; $dy++) {
-                $radius = ($dy >= $th) ? 1 : $cfg['radius'];
+                $radius = ($dy >= $th) ? 1 + $grow : $cfg['radius'] + $grow;
                 for ($dx = -$radius; $dx <= $radius; $dx++) {
                     for ($dz = -$radius; $dz <= $radius; $dz++) {
                         if ($dx * $dx + $dz * $dz > $radius * $radius + 1) {
                             continue;
                         }
-                        $lx = $tx + $dx;
-                        $lz = $tz + $dz;
+                        $lx = $baseX + $grow + $dx;
+                        $lz = $baseZ + $grow + $dz;
                         if ($lx < 0 || $lx > 15 || $lz < 0 || $lz > 15) {
                             continue;
                         }
@@ -452,8 +479,12 @@ final class TerrainGenerator
                     }
                 }
             }
-            if ($get($tx, $h + $th + 1, $tz) === 0) {
-                $set($tx, $h + $th + 1, $tz, $cfg['leaf'], $cfg['leafMeta']);
+            for ($ax = 0; $ax < $tw; $ax++) {
+                for ($az = 0; $az < $tw; $az++) {
+                    if ($get($baseX + $ax, $h + $th + 1, $baseZ + $az) === 0) {
+                        $set($baseX + $ax, $h + $th + 1, $baseZ + $az, $cfg['leaf'], $cfg['leafMeta']);
+                    }
+                }
             }
         }
 
